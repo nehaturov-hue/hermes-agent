@@ -7,6 +7,7 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 """
 from __future__ import annotations
 
+import difflib
 import functools
 import json
 import logging
@@ -137,6 +138,142 @@ _UNDECLARED_ARGS: dict[str, frozenset[str]] = {
 }
 
 
+# A finished review must not be lost when the model flattens metadata keys into
+# top-level arguments. Recovery is bounded and only available to the dispatcher-
+# owned worker whose own task is under a LIVE review claim; everything else keeps
+# the strict unknown-key gate. Values are moved verbatim and later pass through
+# the normal redaction / ownership / approval / artifact / DB gates.
+_REVIEW_RECOVERY_MAX_BYTES = 64 * 1024
+_REVIEW_RECOVERY_INDICATOR = "_review_recovery"
+_REVIEW_RECOVERY_ENVELOPE = "_review_recovery_original_metadata"
+_REVIEW_RECOVERY_VALUE = "original_metadata"
+_REVIEW_LIFECYCLE_KEYS = (
+    "task_id", "board", "summary", "result", "metadata", "artifacts", "created_cards",
+)
+
+
+def _normalized_key(value: Any) -> str:
+    return "".join(ch for ch in str(value).lower() if ch.isalnum())
+
+
+def _near_lifecycle_key(key: Any) -> Optional[str]:
+    """The lifecycle key a misspelled argument most likely meant, if unambiguous."""
+    norm = _normalized_key(key)
+    if len(norm) < 3:
+        return None
+    known = {_normalized_key(name): name for name in _REVIEW_LIFECYCLE_KEYS}
+    close = difflib.get_close_matches(norm, list(known), n=1, cutoff=0.8)
+    return known[close[0]] if close else None
+
+
+def _review_claim_is_current(kb, conn, task_id: str, run_id: Optional[int], claim_lock: str) -> bool:
+    """Proof that ``run_id`` is this task's LIVE reviewer run under ``claim_lock``.
+
+    Held here rather than in the over-ratchet DB module: one indexed task-row
+    read plus that run's ``claimed`` event, on the same connection the handler
+    will mutate. No transcript, board scan, or caller-supplied identity.
+    """
+    row = conn.execute(
+        "SELECT status, claim_lock, current_run_id, worker_pid, worker_started_at "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or row["status"] != "running" or not claim_lock:
+        return False
+    if row["claim_lock"] != claim_lock or row["current_run_id"] != run_id:
+        return False
+    return kb._claim_is_live(row) and kb._retry_status_for_run(conn, task_id, run_id) == "review"
+
+
+def _recover_review_completion_args(args: dict) -> Optional[dict]:
+    """Fold a reviewer's flattened completion arguments back into ``metadata``.
+
+    Returns ``None`` when recovery does not apply, so the caller keeps the
+    unchanged strict validation. Never trusts caller-supplied profile, task
+    text, or a guessed verdict: the dispatcher's env pins must identify this
+    worker's own task, current run, and claim, and the board must confirm that
+    run was claimed from ``review`` and is still live.
+    """
+    env_tid = owned_kanban_task()
+    if not env_tid or _is_delegated_child_context() or not isinstance(args, dict):
+        return None
+    properties = registry.get_schema("kanban_complete")["parameters"]["properties"]
+    extra = sorted(set(args) - set(properties))
+    if not extra:
+        return None
+    explicit_tid = str(args.get("task_id") or "").strip()
+    if explicit_tid and explicit_tid != env_tid:
+        return None
+    env_board = (os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    explicit_board = str(args.get("board") or "").strip()
+    if explicit_board and env_board and explicit_board != env_board:
+        return None
+    try:
+        run_id = int(str(os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip())
+    except ValueError:
+        return None
+    claim_lock = str(os.environ.get("HERMES_KANBAN_CLAIM_LOCK") or "").strip()
+    if not claim_lock:
+        return None
+
+    for key in extra:
+        intended = _near_lifecycle_key(key)
+        if intended:
+            corrected = {name: value for name, value in args.items() if name != key}
+            corrected[intended] = args[key]
+            # The refusal is shown to the model verbatim: redact leaves (keys
+            # and values) before they reach the tool-error bytes.
+            safe_payload = json.dumps(
+                _redact_metadata(corrected), ensure_ascii=False, default=str)
+            raise _Reject(
+                f"kanban_complete: argument {_redact(key)!r} is a near-miss of "
+                f"{_redact(intended)!r}; nothing changed. Corrected payload: "
+                + safe_payload)
+    size = len(json.dumps(args, ensure_ascii=False, default=str).encode("utf-8"))
+    if size > _REVIEW_RECOVERY_MAX_BYTES:
+        raise _Reject(
+            f"kanban_complete: review payload is {size} bytes, above the "
+            f"{_REVIEW_RECOVERY_MAX_BYTES}-byte recovery bound; nothing changed. "
+            "Retry with a smaller handoff that keeps the verdict in summary/metadata.")
+
+    # The claim must be proven on the SAME board the handler will mutate. With
+    # no board/db env pin an explicit board= resolves to another DB, so checking
+    # the default board here would authorize a cross-board completion.
+    try:
+        with _board(args.get("board")) as (kb, conn):
+            if not _review_claim_is_current(kb, conn, env_tid, run_id, claim_lock):
+                return None
+    except ValueError:
+        # Unresolvable explicit slug: keep the strict gate; report it through
+        # the handler's own board path, never through a recovery exception.
+        return None
+
+    original = args.get("metadata")
+    caller_metadata = set(original) if isinstance(original, dict) else set()
+    reserved = {_REVIEW_RECOVERY_INDICATOR, _REVIEW_RECOVERY_ENVELOPE}
+    conflicts = sorted((reserved & (caller_metadata | set(extra))) | (set(extra) & caller_metadata))
+    if conflicts:
+        safe_conflicts = ", ".join(_redact(name) for name in conflicts)
+        raise _Reject(
+            "kanban_complete: recovered fields collide with existing metadata keys "
+            f"({safe_conflicts}); nothing changed. Rename them before retrying.")
+    if isinstance(original, dict):
+        metadata = dict(original)
+    elif original is None:
+        metadata = {}
+    else:
+        metadata = {_REVIEW_RECOVERY_ENVELOPE: {_REVIEW_RECOVERY_VALUE: original}}
+    metadata.update({key: args[key] for key in extra})
+    metadata[_REVIEW_RECOVERY_INDICATOR] = {
+        "applied": True,
+        "recovered_keys": extra,
+        "metadata_input_type": type(original).__name__,
+        "original_metadata_preserved": original is not None and not isinstance(original, dict),
+    }
+    normalized = {name: value for name, value in args.items() if name not in extra}
+    normalized["metadata"] = metadata
+    return normalized
+
+
 def _persisted_identity() -> str:
     """Profile name persisted into board records (comment author, task creator).
 
@@ -159,6 +296,8 @@ def _kanban_handler(tool_name: str) -> Callable:
         @functools.wraps(fn)
         def wrapper(args: dict, **kw) -> str:
             try:
+                if tool_name == "kanban_complete":
+                    args = _recover_review_completion_args(args) or args
                 # Reject typos before a handoff can succeed without its artifacts.
                 properties = registry.get_schema(tool_name)["parameters"]["properties"]
                 allowed = set(properties) | _UNDECLARED_ARGS.get(tool_name, frozenset())
